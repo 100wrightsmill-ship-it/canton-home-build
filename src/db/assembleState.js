@@ -55,7 +55,22 @@ function mapContactRow(c, scopes, pmts, docs, projectIds) {
   };
 }
 
-function mapScopeRow(sc, stages) {
+function mapChecklistRow(cl, items) {
+  return {
+    id: cl.id,
+    version: cl.version,
+    name: cl.name,
+    items: (items || []).map((ci) => ({
+      id: ci.id,
+      version: ci.version,
+      t: ci.item_text || "",
+      d: Boolean(ci.is_done),
+      doneDate: fromDbDate(ci.done_date),
+    })),
+  };
+}
+
+function mapScopeRow(sc, stages, checklists, paymentPlans) {
   return {
     id: sc.id,
     version: sc.version,
@@ -69,6 +84,7 @@ function mapScopeRow(sc, stages) {
     paymentTerms: sc.payment_terms || "",
     stages: stages.map((sg) => ({
       id: sg.id,
+      version: sg.version,
       name: sg.name,
       desc: sg.description || "",
       start: fromDbDate(sg.start_date),
@@ -76,13 +92,22 @@ function mapScopeRow(sc, stages) {
       status: sg.status || "",
     })),
     costs: [],
-    checklists: [],
+    checklists: checklists.map((cl) => mapChecklistRow(cl.row, cl.items)),
+    paymentPlan: paymentPlans.map((plan) => ({
+      id: plan.id,
+      version: plan.version,
+      amt: plan.amount != null ? Number(plan.amount) : 0,
+      due: fromDbDate(plan.due_date),
+      milestone: plan.milestone || "",
+      notes: plan.notes || "",
+    })),
   };
 }
 
 function mapPmtRow(p) {
   return {
     id: p.id,
+    version: p.version,
     num: p.payment_num || 0,
     amt: p.amount != null ? Number(p.amount) : 0,
     due: fromDbDate(p.due_date),
@@ -128,6 +153,7 @@ function mapPayRow(p) {
 function mapDocRow(d, { scopeContactId = null } = {}) {
   return {
     id: d.id,
+    version: d.version,
     pid: d.project_id,
     name: d.name,
     folder: d.folder_key || "",
@@ -155,9 +181,10 @@ function mapDocRowFromTables(d, tables) {
   return mapDocRow(d, { scopeContactId });
 }
 
-function mapPhaseRow(ph) {
+function mapPhaseRow(ph, checklists, materials) {
   return {
     id: ph.id,
+    version: ph.version,
     pid: ph.project_id,
     name: ph.name,
     he: ph.name_he || "",
@@ -166,35 +193,50 @@ function mapPhaseRow(ph) {
     progress: ph.progress || 0,
     who: ph.who || "",
     group: ph.phase_group || "",
-    checklists: [],
-    materials: [],
+    checklists: checklists.map((cl) => mapChecklistRow(cl.row, cl.items)),
+    materials: materials.map((m) => ({
+      id: m.id,
+      version: m.version,
+      name: m.name || "",
+      brand: m.brand || "",
+      desc: m.description || "",
+      color: m.color || "",
+      qty: m.qty != null ? Number(m.qty) : 0,
+      unit: m.unit || "",
+      unitPrice: m.unit_price != null ? Number(m.unit_price) : 0,
+      modelNum: m.model_num || "",
+      store: m.store || "",
+      dimensions: m.dimensions || "",
+      buyer: m.buyer || "",
+      status: m.status || "",
+      imageUrl: m.image_url || "",
+      productUrl: m.product_url || "",
+    })),
   };
 }
 
+function groupBy(rows, key) {
+  const map = new Map();
+  for (const row of rows || []) {
+    const k = row[key];
+    if (!map.has(k)) map.set(k, []);
+    map.get(k).push(row);
+  }
+  return map;
+}
+
 export function assembleStateFromTables(tables, meta = {}) {
-  const cosByProject = new Map();
-  for (const co of tables.project_change_orders || []) {
-    if (!cosByProject.has(co.project_id)) cosByProject.set(co.project_id, []);
-    cosByProject.get(co.project_id).push(co);
-  }
-
-  const stagesByScope = new Map();
-  for (const sg of tables.scope_stages || []) {
-    if (!stagesByScope.has(sg.scope_id)) stagesByScope.set(sg.scope_id, []);
-    stagesByScope.get(sg.scope_id).push(sg);
-  }
-
-  const scopesByContact = new Map();
-  for (const sc of tables.scopes || []) {
-    if (!scopesByContact.has(sc.contact_id)) scopesByContact.set(sc.contact_id, []);
-    scopesByContact.get(sc.contact_id).push(sc);
-  }
-
-  const pmtsByContact = new Map();
-  for (const p of tables.payment_schedules || []) {
-    if (!pmtsByContact.has(p.contact_id)) pmtsByContact.set(p.contact_id, []);
-    pmtsByContact.get(p.contact_id).push(p);
-  }
+  const cosByProject = groupBy(tables.project_change_orders, "project_id");
+  const stagesByScope = groupBy(tables.scope_stages, "scope_id");
+  const scopesByContact = groupBy(tables.scopes, "contact_id");
+  const pmtsByContact = groupBy(tables.payment_schedules, "contact_id");
+  const phaseChecklists = groupBy(tables.phase_checklists, "phase_id");
+  const phaseMaterials = groupBy(tables.phase_materials, "phase_id");
+  const scopeChecklists = groupBy(tables.scope_checklists, "scope_id");
+  const scopePlans = groupBy(tables.scope_payment_plans, "scope_id");
+  const phaseChecklistItems = groupBy(tables.phase_checklist_items, "checklist_id");
+  const scopeChecklistItems = groupBy(tables.scope_checklist_items, "checklist_id");
+  const orderItems = groupBy(tables.material_order_items, "order_id");
 
   const contactProjects = new Map();
   for (const cp of tables.contact_projects || []) {
@@ -235,7 +277,15 @@ export function assembleStateFromTables(tables, meta = {}) {
 
   const contacts = (tables.contacts || []).map((c) => {
     const scopes = (scopesByContact.get(c.id) || []).map((sc) =>
-      mapScopeRow(sc, stagesByScope.get(sc.id) || [])
+      mapScopeRow(
+        sc,
+        stagesByScope.get(sc.id) || [],
+        (scopeChecklists.get(sc.id) || []).map((cl) => ({
+          row: cl,
+          items: scopeChecklistItems.get(cl.id) || [],
+        })),
+        scopePlans.get(sc.id) || [],
+      )
     );
     return mapContactRow(
       c,
@@ -250,9 +300,19 @@ export function assembleStateFromTables(tables, meta = {}) {
     schemaVersion: 1,
     cp: meta.activeProjectId || projs[0]?.id || "p1",
     projs,
-    phases: (tables.phases || []).map(mapPhaseRow),
+    phases: (tables.phases || []).map((ph) =>
+      mapPhaseRow(
+        ph,
+        (phaseChecklists.get(ph.id) || []).map((cl) => ({
+          row: cl,
+          items: phaseChecklistItems.get(cl.id) || [],
+        })),
+        phaseMaterials.get(ph.id) || [],
+      )
+    ),
     tasks: (tables.tasks || []).map((t) => ({
       id: t.id,
+      version: t.version,
       pid: t.project_id,
       phId: t.phase_id || "",
       title: t.title,
@@ -265,6 +325,7 @@ export function assembleStateFromTables(tables, meta = {}) {
     contacts,
     msgs: (tables.messages || []).map((m) => ({
       id: m.id,
+      version: m.version,
       pid: m.project_id,
       from: m.sender || "",
       text: m.body || "",
@@ -272,6 +333,7 @@ export function assembleStateFromTables(tables, meta = {}) {
     })),
     notifs: (tables.notifications || []).map((n) => ({
       id: n.id,
+      version: n.version,
       pid: n.project_id,
       type: n.type || "",
       msg: n.message || "",
@@ -281,19 +343,27 @@ export function assembleStateFromTables(tables, meta = {}) {
     docs: projectDocs.map((d) => mapDocRowFromTables(d, tables)),
     folders: (tables.document_folders || []).map((f) => ({
       id: f.id,
+      version: f.version,
       name: f.name,
       key: f.folder_key,
       parent: f.parent_id,
     })),
     orders: (tables.material_orders || []).map((o) => ({
       id: o.id,
+      version: o.version,
       pid: o.project_id,
       num: o.order_num,
       date: fromDbDate(o.order_date),
       supplier: o.supplier,
       total: o.total != null ? Number(o.total) : 0,
       status: o.status || "",
-      items: [],
+      items: (orderItems.get(o.id) || []).map((item) => ({
+        id: item.id,
+        version: item.version,
+        name: item.name || "",
+        qty: item.qty != null ? Number(item.qty) : 0,
+        unitPrice: item.unit_price != null ? Number(item.unit_price) : 0,
+      })),
     })),
     savedAt: Date.now(),
     stagingDb: true,

@@ -57,6 +57,11 @@ import {
 } from "./production/productionStorage.js";
 import { uiDate, uiDateTime, uiInputDate } from "./staging/stagingFormat.js";
 import { createDbPersistQueue } from "./db/dbPersistQueue.js";
+import {
+  applyVersionsToClientState,
+  describeUnsavedGroup,
+  reloadGroupIntoState,
+} from "./db/rowVersions.js";
 
 function isDbMode() {
   return isAnyDbMode();
@@ -15685,6 +15690,7 @@ function cg() {
     [x, m] = T.useState(null),
     [bootReady, setBootReady] = T.useState(!1),
     [cloudConflict, setCloudConflict] = T.useState(null),
+    [rowSaveIssue, setRowSaveIssue] = T.useState(null),
     [cloudBoot, setCloudBoot] = T.useState({
       offline: !1,
       source: "loading",
@@ -15711,6 +15717,8 @@ function cg() {
     cloudBootOfflineRef = T.useRef(!1),
     bootReadyRef = T.useRef(!1),
     applyCloudRef = T.useRef(null),
+    dbStateRef = T.useRef(null),
+    patchDbVersionsRef = T.useRef(null),
     oe = T.useCallback((g) => {
       if (isDbMode()) return;
       if (!bootReadyRef.current || !uploadQueueRef.current) return;
@@ -15755,7 +15763,8 @@ function cg() {
       dbPersistQueueRef.current = createDbPersistQueue({
         applyDelta: dbApplyDelta,
         onSaving: () => Q({ status: "saving", localOk: !0, cloudOk: !0 }),
-        onSaved: ({ ops }) => {
+        onSaved: ({ ops, result }) => {
+          patchDbVersionsRef.current?.(result?.applied || []);
           Q({ status: "saved", localOk: !0, cloudOk: !0 });
           console.log(
             isProductionDbMode()
@@ -15765,15 +15774,40 @@ function cg() {
           );
         },
         onError: (err) => {
+          const code = err.code || err.body?.code;
+          if (code === "VERSION_CONFLICT") {
+            patchDbVersionsRef.current?.(err.body?.applied || []);
+            const conflicts = err.body?.conflicts || [];
+            const savedSnap = dbPersistQueueRef.current?.getLastSavedSnap?.();
+            const currentSnap = dbStateRef.current;
+            setRowSaveIssue({
+              kind: "conflict",
+              conflicts: conflicts.map((conflict) => ({
+                ...conflict,
+                unsaved: describeUnsavedGroup(
+                  currentSnap,
+                  savedSnap,
+                  conflict.groupKey,
+                ),
+              })),
+            });
+            Q({ status: "conflict", localOk: !0, cloudOk: !1 });
+            m("Some changes were not saved because the cloud copy is newer");
+            return;
+          }
+          if (code === "REFRESH_REQUIRED") {
+            setRowSaveIssue({ kind: "refresh" });
+            Q({ status: "error", localOk: !0, cloudOk: !1 });
+            m("Please refresh this page before saving again");
+            return;
+          }
           Q({
-            status: err.code === "VERSION_CONFLICT" ? "conflict" : "error",
+            status: "error",
             localOk: !0,
             cloudOk: !1,
           });
           m(
-            err.code === "VERSION_CONFLICT"
-              ? "Row conflict — refresh to load latest data"
-              : `${isProductionDbMode() ? "Production" : "Staging"} save failed: ${err.message}`,
+            `${isProductionDbMode() ? "Production" : "Staging"} save failed: ${err.message}`,
           );
         },
         isOffline: () => cloudBootOfflineRef.current,
@@ -15830,6 +15864,7 @@ function cg() {
             return;
           }
           applyCloud(result.state, { commitRevision: !1 });
+          dbStateRef.current = dbSnapshot(result.state);
           dbPersistQueueRef.current?.setBaseline(dbSnapshot(result.state));
           setCloudBoot({
             offline: !!result.offline,
@@ -16039,6 +16074,7 @@ function cg() {
         const q = dbPersistQueueRef.current;
         if (!q) return;
         const snap = dbSnapshot(statePayload);
+        dbStateRef.current = snap;
         if (cloudBoot.offline && q.pendingDeltaCount(snap) > 0) {
           m(
             isProductionDbMode()
@@ -16068,7 +16104,23 @@ function cg() {
         orders: ee,
         cp: d,
       });
-    }, [_, y, h, j, M, F, V, P, w, ee, d, oe, bootReady, cloudBoot.offline]));
+    },     [_, y, h, j, M, F, V, P, w, ee, d, oe, bootReady, cloudBoot.offline]));
+  patchDbVersionsRef.current = (applied) => {
+    if (!applied?.length) return;
+    k((prev) => applyVersionsToClientState({ projs: prev }, applied).projs);
+    C((prev) => applyVersionsToClientState({ phases: prev }, applied).phases);
+    p((prev) => applyVersionsToClientState({ tasks: prev }, applied).tasks);
+    E((prev) => applyVersionsToClientState({ pays: prev }, applied).pays);
+    W((prev) => applyVersionsToClientState({ contacts: prev }, applied).contacts);
+    B((prev) => applyVersionsToClientState({ msgs: prev }, applied).msgs);
+    A((prev) => applyVersionsToClientState({ notifs: prev }, applied).notifs);
+    z((prev) => applyVersionsToClientState({ docs: prev }, applied).docs);
+    L((prev) => applyVersionsToClientState({ folders: prev }, applied).folders);
+    te((prev) => applyVersionsToClientState({ orders: prev }, applied).orders);
+    if (dbStateRef.current) {
+      dbStateRef.current = applyVersionsToClientState(dbStateRef.current, applied);
+    }
+  };
   const persistDocumentUpload = T.useCallback(
     async ({
       file,
@@ -16973,6 +17025,107 @@ function cg() {
               }),
             }),
           x && l.jsx(Wm, { msg: x, onClose: () => m(null) }),
+          rowSaveIssue &&
+            l.jsx(Fe, {
+              title:
+                rowSaveIssue.kind === "refresh"
+                  ? "Please refresh this page"
+                  : "Some changes were not saved",
+              onClose: () => setRowSaveIssue(null),
+              w: 520,
+              children: l.jsxs("div", {
+                style: {
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 12,
+                },
+                children: [
+                  l.jsx("p", {
+                    style: { fontSize: 13, color: u.text2, lineHeight: 1.5 },
+                    children:
+                      rowSaveIssue.kind === "refresh"
+                        ? "Please refresh this page before saving again. This tab was opened before an update and cannot save safely. Your latest edits are still on screen and have not been saved."
+                        : "The cloud copy of this record is newer. The items below were not saved. Other records can still be saved. Review the unsaved changes, then reload this record if you want the cloud copy.",
+                  }),
+                  rowSaveIssue.kind === "conflict" &&
+                    (rowSaveIssue.conflicts || []).map((conflict) =>
+                      l.jsxs(
+                        "div",
+                        {
+                          style: {
+                            fontSize: 12,
+                            color: u.yellow,
+                            padding: 8,
+                            borderRadius: 8,
+                            background: u.yellow + "14",
+                          },
+                          children: [
+                            l.jsx("div", {
+                              children: (conflict.unsaved || []).join(" · ") ||
+                                `${conflict.table} ${conflict.id} was not saved.`,
+                            }),
+                            l.jsx(H, {
+                              v: "primary",
+                              onClick: async () => {
+                                const fresh = await dbFetchState();
+                                if (!fresh.ok || !fresh.state) {
+                                  m("Could not reload that record");
+                                  return;
+                                }
+                                const current = dbStateRef.current || {};
+                                const reloaded = reloadGroupIntoState(
+                                  current,
+                                  fresh.state,
+                                  conflict.groupKey,
+                                );
+                                a(reloaded.cp || d);
+                                k(reloaded.projs || []);
+                                C(reloaded.phases || []);
+                                p(reloaded.tasks || []);
+                                E(reloaded.pays || []);
+                                W(reloaded.contacts || []);
+                                B(reloaded.msgs || []);
+                                A(reloaded.notifs || []);
+                                z(reloaded.docs || []);
+                                L(reloaded.folders || []);
+                                te(reloaded.orders || []);
+                                dbStateRef.current = reloaded;
+                                const q = dbPersistQueueRef.current;
+                                const saved = q?.getLastSavedSnap?.() || {};
+                                q?.adoptReloadedSnapshot?.(
+                                  reloadGroupIntoState(
+                                    saved,
+                                    fresh.state,
+                                    conflict.groupKey,
+                                  ),
+                                );
+                                q?.unblockGroup?.(conflict.groupKey);
+                                setRowSaveIssue(null);
+                                m("Record reloaded from the cloud");
+                              },
+                              children: "Reload this record",
+                            }),
+                          ],
+                        },
+                        conflict.groupKey,
+                      ),
+                    ),
+                  l.jsx("div", {
+                    style: {
+                      display: "flex",
+                      gap: 8,
+                      justifyContent: "flex-end",
+                    },
+                    children: l.jsx(H, {
+                      v: "secondary",
+                      onClick: () => setRowSaveIssue(null),
+                      children:
+                        rowSaveIssue.kind === "refresh" ? "Keep editing" : "Not now",
+                    }),
+                  }),
+                ],
+              }),
+            }),
           cloudConflict &&
             l.jsx(Fe, {
               title:

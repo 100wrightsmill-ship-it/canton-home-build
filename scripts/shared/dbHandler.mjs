@@ -4,6 +4,8 @@
 import { assembleStateFromTables } from "../../src/db/assembleState.js";
 import { computeDeltaOps } from "../../src/db/deltaApply.js";
 import { TABLE_INSERT_ORDER, TABLE_PRIMARY_KEY, tableFqn } from "../../src/db/tableOrder.js";
+import { VERSIONED_TABLES } from "../../src/db/versionTables.js";
+import { groupDeltaOps, parseVersion } from "../../src/db/rowVersions.js";
 import { parseStorageObjectPath } from "./storagePath.mjs";
 import { resolveDocumentStoragePath } from "./resolveDocumentStorage.mjs";
 const NO_SOFT_DELETE = new Set(["contact_projects"]);
@@ -69,10 +71,56 @@ export function createDbHandler(pool, { mode = "db", storage = null } = {}) {
     if (auditLog.length > 500) auditLog.shift();
   }
 
+  function requireExpectedVersion(op) {
+    if (!VERSIONED_TABLES.includes(op.table)) return null;
+    const version = parseVersion(op.expectedVersion);
+    if (version == null) {
+      throw Object.assign(
+        new Error("Please refresh this page before saving again. This tab is missing record versions."),
+        { code: "REFRESH_REQUIRED", table: op.table, id: op.id || op.row?.id || null },
+      );
+    }
+    return version;
+  }
+
+  function summarizeApplied(table, row) {
+    if (!row) return null;
+    const id = table === "contact_projects" ? `${row.contact_id}:${row.project_id}` : row.id;
+    return { table, id, version: row.version ?? null, row };
+  }
+
   async function applyOp(client, op) {
     assertProductionDocumentOp(op, mode);
     const { table } = op;
     if (op.op === "insert") {
+      const pk = TABLE_PRIMARY_KEY[table]?.[0] || "id";
+      if (table !== "contact_projects") {
+        const { rows: existing } = await client.query(
+          `SELECT * FROM ${tableFqn(table)} WHERE ${pk} = $1`,
+          [op.row.id],
+        );
+        if (existing[0]?.deleted_at) {
+          const version = requireExpectedVersion({ ...op, id: op.row.id });
+          const patch = { ...op.row };
+          delete patch.id;
+          delete patch.created_at;
+          delete patch.version;
+          delete patch.deleted_at;
+          const cols = Object.keys(patch).filter((c) => patch[c] !== undefined);
+          const sets = ["deleted_at = NULL", ...cols.map((c, i) => `${c} = $${i + 2}`)].join(", ");
+          const sql = `UPDATE ${tableFqn(table)} SET ${sets} WHERE ${pk} = $1 AND version = $${cols.length + 2} AND deleted_at IS NOT NULL RETURNING *`;
+          const result = await client.query(sql, [op.row.id, ...cols.map((c) => patch[c]), version]);
+          if (result.rowCount === 0) {
+            throw Object.assign(new Error(`Version conflict: ${table}.${op.row.id}`), {
+              code: "VERSION_CONFLICT",
+              table,
+              id: op.row.id,
+            });
+          }
+          recordAudit({ op: "restore", table, id: op.row.id, sql: "RESTORE", rowCount: 1 });
+          return result.rows[0];
+        }
+      }
       const cols = Object.keys(op.row).filter((c) => op.row[c] !== undefined);
       const placeholders = cols.map((_, i) => `$${i + 1}`).join(", ");
       const sql = `INSERT INTO ${tableFqn(table)} (${cols.join(", ")}) VALUES (${placeholders}) RETURNING *`;
@@ -87,18 +135,22 @@ export function createDbHandler(pool, { mode = "db", storage = null } = {}) {
         [op.id]
       );
       if (!existing.length) throw Object.assign(new Error(`Row not found: ${table}.${op.id}`), { code: "NOT_FOUND" });
-      const version = op.expectedVersion ?? existing[0].version;
+      const version = requireExpectedVersion(op);
       const patch = { ...op.row };
       delete patch.id;
       delete patch.created_at;
       delete patch.version;
       const cols = Object.keys(patch);
       const sets = cols.map((c, i) => `${c} = $${i + 2}`).join(", ");
-      const sql = `UPDATE ${tableFqn(table)} SET ${sets} WHERE ${pk} = $1 AND version = $${cols.length + 2} RETURNING *`;
+      const sql = `UPDATE ${tableFqn(table)} SET ${sets} WHERE ${pk} = $1 AND version = $${cols.length + 2} AND deleted_at IS NULL RETURNING *`;
       const vals = [op.id, ...cols.map((c) => patch[c]), version];
       const result = await client.query(sql, vals);
       if (result.rowCount === 0) {
-        throw Object.assign(new Error(`Version conflict: ${table}.${op.id}`), { code: "VERSION_CONFLICT" });
+        throw Object.assign(new Error(`Version conflict: ${table}.${op.id}`), {
+          code: "VERSION_CONFLICT",
+          table,
+          id: op.id,
+        });
       }
       recordAudit({ op: "update", table, id: op.id, sql: "UPDATE", rowCount: 1 });
       return result.rows[0];
@@ -111,8 +163,16 @@ export function createDbHandler(pool, { mode = "db", storage = null } = {}) {
         return rows[0];
       }
       const pk = TABLE_PRIMARY_KEY[table]?.[0] || "id";
-      const sql = `UPDATE ${tableFqn(table)} SET deleted_at = now() WHERE ${pk} = $1 AND deleted_at IS NULL RETURNING *`;
-      const { rows, rowCount } = await client.query(sql, [op.id]);
+      const version = requireExpectedVersion(op);
+      const sql = `UPDATE ${tableFqn(table)} SET deleted_at = now() WHERE ${pk} = $1 AND version = $2 AND deleted_at IS NULL RETURNING *`;
+      const { rows, rowCount } = await client.query(sql, [op.id, version]);
+      if (rowCount === 0) {
+        throw Object.assign(new Error(`Version conflict: ${table}.${op.id}`), {
+          code: "VERSION_CONFLICT",
+          table,
+          id: op.id,
+        });
+      }
       recordAudit({ op: "soft_delete", table, id: op.id, sql: "SOFT_DELETE", rowCount });
       return rows[0];
     }
@@ -132,6 +192,44 @@ export function createDbHandler(pool, { mode = "db", storage = null } = {}) {
       throw e;
     }
     return applied;
+  }
+
+  async function applyGroupedDelta(client, before, after) {
+    const ops = computeDeltaOps(before, after);
+    if (ops.some((op) => VERSIONED_TABLES.includes(op.table) && parseVersion(op.expectedVersion) == null && op.op !== "insert")) {
+      throw Object.assign(
+        new Error("Please refresh this page before saving again. This tab is missing record versions."),
+        { code: "REFRESH_REQUIRED" },
+      );
+    }
+    const groups = groupDeltaOps(ops, before, after);
+    const applied = [];
+    const conflicts = [];
+
+    for (const group of groups) {
+      try {
+        const rows = await applyOps(client, group.ops);
+        for (let i = 0; i < group.ops.length; i++) {
+          const summary = summarizeApplied(group.ops[i].table, rows[i]);
+          if (summary) applied.push(summary);
+        }
+      } catch (e) {
+        if (e.code === "REFRESH_REQUIRED") throw e;
+        if (e.code === "VERSION_CONFLICT") {
+          conflicts.push({
+            groupKey: group.key,
+            table: e.table || group.ops[0]?.table,
+            id: e.id || group.ops[0]?.id || group.ops[0]?.row?.id,
+            error: e.message,
+            ops: group.ops,
+          });
+          continue;
+        }
+        throw e;
+      }
+    }
+
+    return { ops, applied, conflicts };
   }
 
   async function readBody(req) {
@@ -203,12 +301,25 @@ export function createDbHandler(pool, { mode = "db", storage = null } = {}) {
 
       if (path === "/api/delta" && req.method === "POST") {
         const body = await readJsonBody(req);
-        const ops = computeDeltaOps(body.before, body.after);
-        if (ops.length === 0) return json(200, { ok: true, ops: [], applied: 0 });
         const client = await pool.connect();
         try {
-          const applied = await applyOps(client, ops);
-          return json(200, { ok: true, ops, applied: applied.length });
+          const result = await applyGroupedDelta(client, body.before, body.after);
+          if (result.conflicts.length) {
+            return json(409, {
+              ok: false,
+              code: "VERSION_CONFLICT",
+              error: `Version conflict: ${result.conflicts[0].table}.${result.conflicts[0].id}`,
+              ops: result.ops,
+              applied: result.applied,
+              conflicts: result.conflicts,
+            });
+          }
+          return json(200, {
+            ok: true,
+            ops: result.ops,
+            applied: result.applied,
+            conflicts: [],
+          });
         } finally {
           client.release();
         }
@@ -351,8 +462,14 @@ export function createDbHandler(pool, { mode = "db", storage = null } = {}) {
 
       return json(404, { ok: false, error: "Not found" });
     } catch (e) {
-      const status = e.code === "VERSION_CONFLICT" ? 409 : 500;
-      return json(status, { ok: false, error: e.message, code: e.code || null });
+      const status = e.code === "VERSION_CONFLICT" || e.code === "REFRESH_REQUIRED" ? 409 : 500;
+      return json(status, {
+        ok: false,
+        error: e.message,
+        code: e.code || null,
+        table: e.table || null,
+        id: e.id || null,
+      });
     }
   };
 }

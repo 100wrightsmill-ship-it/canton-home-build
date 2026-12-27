@@ -15,6 +15,7 @@ async function api(path, options = {}) {
     const err = new Error(body.error || res.statusText);
     err.code = body.code;
     err.status = res.status;
+    err.body = body;
     throw err;
   }
   return body;

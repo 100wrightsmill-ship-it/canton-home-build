@@ -15,6 +15,9 @@ import {
   emptyToNull,
 } from "./transform.js";
 import { extractRowsFromState } from "./extractRows.js";
+import { TABLE_INSERT_ORDER } from "./tableOrder.js";
+import { VERSIONED_TABLES } from "./versionTables.js";
+import { collectVersionsFromState, lookupVersion } from "./rowVersions.js";
 
 function rowKey(table, row) {
   if (table === "contact_projects") return `${row.contact_id}:${row.project_id}`;
@@ -29,28 +32,20 @@ function contactProjectKey(c, pid) {
   return `${c}:${pid}`;
 }
 
+function expectedVersionFor(table, id, versionMap) {
+  if (!VERSIONED_TABLES.includes(table)) return undefined;
+  return lookupVersion(versionMap, table, id);
+}
+
 export function computeDeltaOps(before, after) {
   const ops = [];
-  const beforeRows = extractRowsFromState(before || { projs: [], pays: [], contacts: [] }).tables;
+  const beforeState = before || { projs: [], pays: [], contacts: [] };
+  const beforeRows = extractRowsFromState(beforeState).tables;
   const afterRows = extractRowsFromState(after).tables;
+  const beforeVersions = collectVersionsFromState(beforeState);
+  const afterVersions = collectVersionsFromState(after);
 
-  const tableNames = [
-    "projects",
-    "contacts",
-    "contact_projects",
-    "project_change_orders",
-    "phases",
-    "scopes",
-    "scope_stages",
-    "scope_checklists",
-    "scope_checklist_items",
-    "payment_schedules",
-    "pays",
-    "documents",
-    "tasks",
-  ];
-
-  for (const table of tableNames) {
+  for (const table of TABLE_INSERT_ORDER) {
     const prev = beforeRows[table] || [];
     const next = afterRows[table] || [];
     const prevMap = indexById(prev, table);
@@ -60,14 +55,18 @@ export function computeDeltaOps(before, after) {
       const key = rowKey(table, row);
       const old = prevMap.get(key);
       if (!old) {
-        ops.push({ op: "insert", table, row });
+        const insertOp = { op: "insert", table, row };
+        if (VERSIONED_TABLES.includes(table)) {
+          insertOp.expectedVersion = lookupVersion(afterVersions, table, row.id);
+        }
+        ops.push(insertOp);
       } else if (JSON.stringify(stableRow(old)) !== JSON.stringify(stableRow(row))) {
         ops.push({
           op: "update",
           table,
           id: table === "contact_projects" ? key : row.id,
           row,
-          expectedVersion: old.version ?? 1,
+          expectedVersion: expectedVersionFor(table, row.id, beforeVersions),
         });
       }
     }
@@ -80,6 +79,11 @@ export function computeDeltaOps(before, after) {
           id: table === "contact_projects" ? key : row.id,
           contact_id: row.contact_id,
           project_id: row.project_id,
+          expectedVersion: expectedVersionFor(
+            table,
+            table === "contact_projects" ? key : row.id,
+            beforeVersions,
+          ),
         });
       }
     }
@@ -134,8 +138,8 @@ export function opUpdatePay(pay, version) {
   return [{ op: "update", table: "pays", id: pay.id, row: mapPay(pay), expectedVersion: version }];
 }
 
-export function opSoftDeletePay(id) {
-  return [{ op: "soft_delete", table: "pays", id }];
+export function opSoftDeletePay(id, version) {
+  return [{ op: "soft_delete", table: "pays", id, expectedVersion: version }];
 }
 
 export function opInsertChangeOrder(co, projectId) {
